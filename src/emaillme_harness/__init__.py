@@ -35,6 +35,7 @@ from emaillme_harness.policy import (
     standard_policy,
     tenant_id_for_org,
     tenant_id_for_owner,
+    validate_identifier,
 )
 from emaillme_harness.protocols import (
     ApprovalGate,
@@ -49,6 +50,7 @@ from emaillme_harness.scheduler import (
     ScheduledWakeup,
     ScheduleLimitError,
     ScheduleManager,
+    validate_schedule_expression,
 )
 from emaillme_harness.session import (
     INLINE_PAYLOAD_MAX_BYTES,
@@ -153,5 +155,7 @@ __all__ = [
     "standard_policy",
     "tenant_id_for_org",
     "tenant_id_for_owner",
+    "validate_identifier",
+    "validate_schedule_expression",
     "wrap_untrusted_block",
 ]

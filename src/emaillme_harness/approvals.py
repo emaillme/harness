@@ -7,20 +7,22 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from emaillme_harness.policy import validate_identifier
 from emaillme_harness.protocols import ApprovalGate, EnvelopeCrypto, StateStore
 
 APPROVAL_TTL_SECONDS = 7 * 24 * 3600
 APPROVAL_RETENTION_TTL_SECONDS = 90 * 24 * 3600
 TOOL_TRUST_STREAK_REQUIRED = 3
+MAX_TRUST_UPDATE_RETRIES = 16
 RESOLVED_STATUSES = frozenset({"approved", "done", "rejected", "declined", "failed", "expired"})
 
 
 def _aprv_pk(tenant_id: str) -> str:
-    return f"aprv#{tenant_id}"
+    return f"aprv#{validate_identifier(tenant_id, field='tenant_id')}"
 
 
 def _tool_trust_pk(tenant_id: str) -> str:
-    return f"aprv#trust#{tenant_id}"
+    return f"aprv_trust#{validate_identifier(tenant_id, field='tenant_id')}"
 
 
 def _tool_trust_sk(tool_name: str) -> str:
@@ -75,22 +77,23 @@ class ApprovalManager:
         aid = str(item.get("approval_id") or item.get("sk") or "")
         item_owner = str(item.get("owner_email") or "").strip().lower()
         caller_owner = str(owner_id or "").strip().lower()
-        owner_mismatch = bool(caller_owner and item_owner and caller_owner != item_owner)
-        effective_owner = caller_owner or item_owner
+        authorized = bool(caller_owner) and (not item_owner or caller_owner == item_owner)
+
         raw_args = item.get("args_preview")
-        if owner_mismatch:
-            args: Any = {}
-        elif effective_owner and self._crypto.is_sealed(raw_args):
-            args = self._crypto.open_json(effective_owner, f"aprv_args:{aid}", raw_args)
-        else:
-            args = raw_args if isinstance(raw_args, dict) else {}
         raw_tok = item.get("task_token")
-        if owner_mismatch:
+        if not authorized:
+            args: Any = {}
             token = ""
-        elif effective_owner and self._crypto.is_sealed(raw_tok):
-            token = str(self._crypto.open_json(effective_owner, f"aprv_token:{aid}", raw_tok))
         else:
-            token = str(raw_tok or "")
+            if not self._crypto.is_sealed(raw_args):
+                raise ValueError(f"unsealed_approval_args:{aid}")
+            args = self._crypto.open_json(caller_owner, f"aprv_args:{aid}", raw_args)
+            if raw_tok:
+                if not self._crypto.is_sealed(raw_tok):
+                    raise ValueError(f"unsealed_approval_token:{aid}")
+                token = str(self._crypto.open_json(caller_owner, f"aprv_token:{aid}", raw_tok))
+            else:
+                token = ""
         raw_meta = item.get("metadata")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         rec = ApprovalRecord(
@@ -119,9 +122,10 @@ class ApprovalManager:
         retention_ttl_seconds: int = APPROVAL_RETENTION_TTL_SECONDS,
     ) -> int:
         """Mark pending approvals past ``expires_at`` as expired."""
+        pk = _aprv_pk(tenant_id)
         now = int(time.time())
         expired = 0
-        for item in self._state.query_pk(_aprv_pk(tenant_id)):
+        for item in self._state.query_pk(pk):
             if str(item.get("status") or "") != "pending":
                 continue
             exp = int(item.get("expires_at") or 0)
@@ -129,8 +133,8 @@ class ApprovalManager:
                 aid = str(item.get("approval_id") or item.get("sk") or "")
                 if not aid:
                     continue
-                self._state.update_fields(
-                    _aprv_pk(tenant_id),
+                updated = self._state.update_fields(
+                    pk,
                     aid,
                     {
                         "status": "expired",
@@ -138,8 +142,10 @@ class ApprovalManager:
                         "delivered_to_thread": False,
                         "ttl": now + retention_ttl_seconds,
                     },
+                    expected_fields={"status": "pending"},
                 )
-                expired += 1
+                if updated:
+                    expired += 1
         return expired
 
     def find_pending_duplicate(
@@ -153,21 +159,29 @@ class ApprovalManager:
         args_fingerprint: str = "",
     ) -> ApprovalRecord | None:
         """Return an existing non-expired pending approval matching the call."""
+        pk = _aprv_pk(tenant_id)
+        clean_thread = validate_identifier(thread_id, field="thread_id")
+        caller_owner = str(owner_id or "").strip().lower()
+        if not caller_owner:
+            return None
         now = int(time.time())
-        for item in self._state.query_pk(_aprv_pk(tenant_id)):
+        for item in self._state.query_pk(pk):
             if str(item.get("status") or "") != "pending":
+                continue
+            item_owner = str(item.get("owner_email") or "").strip().lower()
+            if not item_owner or item_owner != caller_owner:
                 continue
             exp = int(item.get("expires_at") or 0)
             if exp and exp <= now:
                 continue
             meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
             if (
-                str(item.get("thread_id") or "") == thread_id
+                str(item.get("thread_id") or "") == clean_thread
                 and str(item.get("tool_name") or "") == tool_name
                 and str(item.get("server_id") or "") == server_id
                 and (not args_fingerprint or str(meta.get("args_fingerprint") or "") == args_fingerprint)
             ):
-                rec, _ = self._decode_item(item, tenant_id=tenant_id, owner_id=owner_id)
+                rec, _ = self._decode_item(item, tenant_id=tenant_id, owner_id=caller_owner)
                 return rec
         return None
 
@@ -186,23 +200,33 @@ class ApprovalManager:
         metadata: dict[str, Any] | None = None,
         ttl_seconds: int | None = None,
     ) -> ApprovalRecord:
-        aid = approval_id or secrets.token_hex(16)
+        clean_tid = validate_identifier(tenant_id, field="tenant_id")
+        clean_thread = validate_identifier(thread_id, field="thread_id")
+        aid = (
+            validate_identifier(approval_id, field="approval_id")
+            if approval_id is not None
+            else secrets.token_hex(16)
+        )
+        owner_clean = str(owner_id or "").strip().lower()
+        if not owner_clean:
+            raise ValueError("owner_id_required")
         now = int(time.time())
         effective_ttl = self._ttl_seconds if ttl_seconds is None else max(60, int(ttl_seconds))
         expires_at = now + effective_ttl
-        owner_clean = owner_id.strip().lower()
-        sealed_args = self._crypto.seal_json(owner_id, f"aprv_args:{aid}", args_preview)
+        sealed_args = self._crypto.seal_json(owner_clean, f"aprv_args:{aid}", args_preview)
         sealed_token = (
-            self._crypto.seal_json(owner_id, f"aprv_token:{aid}", task_token) if task_token else ""
+            self._crypto.seal_json(owner_clean, f"aprv_token:{aid}", task_token)
+            if task_token
+            else ""
         )
         meta = dict(metadata) if isinstance(metadata, dict) else {}
         item: dict[str, Any] = {
-            "pk": _aprv_pk(tenant_id),
+            "pk": _aprv_pk(clean_tid),
             "sk": aid,
             "approval_id": aid,
-            "tenant_id": tenant_id,
+            "tenant_id": clean_tid,
             "owner_email": owner_clean,
-            "thread_id": thread_id,
+            "thread_id": clean_thread,
             "tool_name": tool_name,
             "server_id": server_id,
             "args_preview": sealed_args,
@@ -219,8 +243,8 @@ class ApprovalManager:
         self._state.put_item(item)
         return ApprovalRecord(
             approval_id=aid,
-            tenant_id=tenant_id,
-            thread_id=thread_id,
+            tenant_id=clean_tid,
+            thread_id=clean_thread,
             tool_name=tool_name,
             args_preview=args_preview,
             status="pending",
@@ -241,13 +265,16 @@ class ApprovalManager:
         approval_id: str,
         tool_name: str,
     ) -> str:
+        clean_tid = validate_identifier(tenant_id, field="tenant_id")
+        clean_thread = validate_identifier(thread_id, field="thread_id")
+        clean_aid = validate_identifier(approval_id, field="approval_id")
         if self._gate is None:
             return ""
         return self._gate.start_pause(
-            tenant_id=tenant_id,
+            tenant_id=clean_tid,
             owner_id=owner_id,
-            thread_id=thread_id,
-            approval_id=approval_id,
+            thread_id=clean_thread,
+            approval_id=clean_aid,
             tool_name=tool_name,
         )
 
@@ -259,8 +286,16 @@ class ApprovalManager:
         approval_id: str,
     ) -> tuple[ApprovalRecord | None, str]:
         """Return ``(ApprovalRecord, plaintext_task_token)`` or ``(None, "")``."""
-        item = self._state.get_item(_aprv_pk(tenant_id), approval_id)
+        pk = _aprv_pk(tenant_id)
+        clean_aid = validate_identifier(approval_id, field="approval_id")
+        caller_owner = str(owner_id or "").strip().lower()
+        if not caller_owner:
+            return None, ""
+        item = self._state.get_item(pk, clean_aid)
         if not item:
+            return None, ""
+        item_owner = str(item.get("owner_email") or "").strip().lower()
+        if not item_owner or caller_owner != item_owner:
             return None, ""
         now = int(time.time())
         if (
@@ -268,18 +303,27 @@ class ApprovalManager:
             and int(item.get("expires_at") or 0) > 0
             and int(item.get("expires_at") or 0) <= now
         ):
-            self._state.update_fields(
-                _aprv_pk(tenant_id),
-                approval_id,
+            updated = self._state.update_fields(
+                pk,
+                clean_aid,
                 {
                     "status": "expired",
                     "updated_at": now,
                     "delivered_to_thread": False,
                     "ttl": now + APPROVAL_RETENTION_TTL_SECONDS,
                 },
+                expected_fields={"status": "pending"},
             )
-            item = {**item, "status": "expired", "updated_at": now, "delivered_to_thread": False}
-        return self._decode_item(item, tenant_id=tenant_id, owner_id=owner_id)
+            if updated:
+                item = {
+                    **item,
+                    "status": "expired",
+                    "updated_at": now,
+                    "delivered_to_thread": False,
+                }
+            else:
+                item = self._state.get_item(pk, clean_aid) or item
+        return self._decode_item(item, tenant_id=tenant_id, owner_id=caller_owner)
 
     def list(
         self,
@@ -288,17 +332,24 @@ class ApprovalManager:
         owner_id: str,
         status: str = "pending",
     ) -> list[dict[str, Any]]:
+        pk = _aprv_pk(tenant_id)
+        caller_owner = str(owner_id or "").strip().lower()
+        if not caller_owner:
+            return []
         self.expire_stale(tenant_id=tenant_id)
-        items = self._state.query_pk(_aprv_pk(tenant_id))
+        items = self._state.query_pk(pk)
         if not items:
             return []
         want_status = "" if status in ("", "all") else status
         out: list[dict[str, Any]] = []
         for item in items:
+            item_owner = str(item.get("owner_email") or "").strip().lower()
+            if not item_owner or item_owner != caller_owner:
+                continue
             item_status = str(item.get("status") or "pending")
             if want_status and item_status != want_status:
                 continue
-            rec, _ = self._decode_item(item, tenant_id=tenant_id, owner_id=owner_id)
+            rec, _ = self._decode_item(item, tenant_id=tenant_id, owner_id=caller_owner)
             out.append(
                 {
                     "approval_id": rec.approval_id,
@@ -330,17 +381,43 @@ class ApprovalManager:
         update_trust: bool = True,
     ) -> dict[str, Any]:
         """Approve or reject a pending tool call, resume the gate if waiting, and update trust."""
-        rec, task_token = self.get(
-            tenant_id=tenant_id, owner_id=owner_id, approval_id=approval_id
-        )
-        if rec is None:
+        pk = _aprv_pk(tenant_id)
+        clean_aid = validate_identifier(approval_id, field="approval_id")
+        caller_owner = str(owner_id or "").strip().lower()
+        if not caller_owner:
+            return {"ok": False, "error": "forbidden"}
+
+        raw_item = self._state.get_item(pk, clean_aid)
+        if not raw_item:
             return {"ok": False, "error": "approval_not_found"}
-        if rec.status == "expired":
-            return {"ok": False, "error": "approval_expired", "status": "expired"}
-        if rec.status != "pending":
-            return {"ok": False, "error": "approval_already_decided", "status": rec.status}
+
+        item_owner = str(raw_item.get("owner_email") or "").strip().lower()
+        if not item_owner or caller_owner != item_owner:
+            return {"ok": False, "error": "forbidden"}
 
         now = int(time.time())
+        current_status = str(raw_item.get("status") or "pending")
+        expires_at = int(raw_item.get("expires_at") or 0)
+        if current_status == "pending" and expires_at > 0 and expires_at <= now:
+            self._state.update_fields(
+                pk,
+                clean_aid,
+                {
+                    "status": "expired",
+                    "updated_at": now,
+                    "delivered_to_thread": False,
+                    "ttl": now + APPROVAL_RETENTION_TTL_SECONDS,
+                },
+                expected_fields={"status": "pending"},
+            )
+            return {"ok": False, "error": "approval_expired", "status": "expired"}
+        if current_status == "expired":
+            return {"ok": False, "error": "approval_expired", "status": "expired"}
+        if current_status != "pending":
+            return {"ok": False, "error": "approval_already_decided", "status": current_status}
+
+        rec, task_token = self._decode_item(raw_item, tenant_id=tenant_id, owner_id=caller_owner)
+
         new_status = "approved" if approved else "rejected"
         fields: dict[str, Any] = {
             "status": new_status,
@@ -351,7 +428,18 @@ class ApprovalManager:
         }
         if not approved and reason:
             fields["decline_reason"] = reason[:500]
-        self._state.update_fields(_aprv_pk(tenant_id), approval_id, fields)
+        updated = self._state.update_fields(
+            pk,
+            clean_aid,
+            fields,
+            expected_fields={"status": "pending"},
+        )
+        if not updated:
+            latest = self._state.get_item(pk, clean_aid) or {}
+            latest_status = str(latest.get("status") or "unknown")
+            if latest_status == "expired":
+                return {"ok": False, "error": "approval_expired", "status": "expired"}
+            return {"ok": False, "error": "approval_already_decided", "status": latest_status}
 
         if self._gate is not None and task_token:
             self._gate.complete_pause(
@@ -359,7 +447,7 @@ class ApprovalManager:
                 approved=approved,
                 payload={
                     "approved": approved,
-                    "approval_id": approval_id,
+                    "approval_id": clean_aid,
                     "tenant_id": tenant_id,
                     "thread_id": rec.thread_id,
                     "tool_name": rec.tool_name,
@@ -375,7 +463,7 @@ class ApprovalManager:
             )
         return {
             "ok": True,
-            "approval_id": approval_id,
+            "approval_id": clean_aid,
             "status": new_status,
             "tool_trust": trust,
         }
@@ -392,6 +480,8 @@ class ApprovalManager:
         retention_ttl_seconds: int = APPROVAL_RETENTION_TTL_SECONDS,
     ) -> None:
         """Persist execution result or failure state on an approval record."""
+        pk = _aprv_pk(tenant_id)
+        clean_aid = validate_identifier(approval_id, field="approval_id")
         now = int(time.time())
         fields: dict[str, Any] = {
             "status": status,
@@ -403,7 +493,7 @@ class ApprovalManager:
             fields["result"] = result
         if decline_reason:
             fields["decline_reason"] = decline_reason[:500]
-        self._state.update_fields(_aprv_pk(tenant_id), approval_id, fields)
+        self._state.update_fields(pk, clean_aid, fields)
 
     def pop_resolved_for_thread(
         self,
@@ -413,11 +503,19 @@ class ApprovalManager:
         thread_id: str,
     ) -> list[ApprovalRecord]:
         """Return resolved approvals for *thread_id* not yet delivered, marking them delivered."""
+        pk = _aprv_pk(tenant_id)
+        clean_thread = validate_identifier(thread_id, field="thread_id")
+        caller_owner = str(owner_id or "").strip().lower()
+        if not caller_owner:
+            return []
         self.expire_stale(tenant_id=tenant_id)
         now = int(time.time())
         resolved: list[ApprovalRecord] = []
-        for item in self._state.query_pk(_aprv_pk(tenant_id)):
-            if str(item.get("thread_id") or "") != thread_id:
+        for item in self._state.query_pk(pk):
+            if str(item.get("thread_id") or "") != clean_thread:
+                continue
+            item_owner = str(item.get("owner_email") or "").strip().lower()
+            if not item_owner or item_owner != caller_owner:
                 continue
             status = str(item.get("status") or "")
             if status not in RESOLVED_STATUSES:
@@ -427,15 +525,18 @@ class ApprovalManager:
             aid = str(item.get("approval_id") or item.get("sk") or "")
             if not aid:
                 continue
-            self._state.update_fields(
-                _aprv_pk(tenant_id),
+            updated = self._state.update_fields(
+                pk,
                 aid,
                 {"delivered_to_thread": True, "updated_at": now},
+                expected_fields={"delivered_to_thread": False},
             )
+            if not updated:
+                continue
             rec, _ = self._decode_item(
                 {**item, "delivered_to_thread": True},
                 tenant_id=tenant_id,
-                owner_id=owner_id or str(item.get("owner_email") or ""),
+                owner_id=caller_owner,
             )
             resolved.append(rec)
         resolved.sort(key=lambda r: r.created_at)
@@ -479,25 +580,45 @@ class ApprovalManager:
         tool_name: str,
         streak_required: int | None = None,
     ) -> dict[str, Any]:
+        pk = _tool_trust_pk(tenant_id)
         clean = (tool_name or "").strip().lower()[:120] or "unknown"
+        sk = _tool_trust_sk(clean)
         threshold = max(
             1, int(streak_required if streak_required is not None else self._trust_streak_required)
         )
-        current = self.get_tool_trust(tenant_id=tenant_id, tool_name=clean)
-        streak = int(current["streak"]) + 1
-        trusted = streak >= threshold
-        self._state.put_item(
-            {
-                "pk": _tool_trust_pk(tenant_id),
-                "sk": _tool_trust_sk(clean),
-                "tenant_id": tenant_id,
-                "tool_name": clean,
-                "streak": streak,
-                "trusted": trusted,
-                "updated_at": int(time.time()),
-            }
-        )
-        return {"tool_name": clean, "streak": streak, "trusted": trusted}
+        for _ in range(MAX_TRUST_UPDATE_RETRIES):
+            existing = self._state.get_item(pk, sk)
+            now = int(time.time())
+            if existing is None:
+                streak = 1
+                trusted = streak >= threshold
+                inserted = self._state.put_item(
+                    {
+                        "pk": pk,
+                        "sk": sk,
+                        "tenant_id": tenant_id,
+                        "tool_name": clean,
+                        "streak": streak,
+                        "trusted": trusted,
+                        "updated_at": now,
+                    },
+                    if_not_exists=True,
+                )
+                if inserted:
+                    return {"tool_name": clean, "streak": streak, "trusted": trusted}
+                continue
+            cur_streak = int(existing.get("streak") or 0)
+            streak = cur_streak + 1
+            trusted = streak >= threshold
+            updated = self._state.update_fields(
+                pk,
+                sk,
+                {"streak": streak, "trusted": trusted, "updated_at": now},
+                expected_fields={"streak": cur_streak},
+            )
+            if updated:
+                return {"tool_name": clean, "streak": streak, "trusted": trusted}
+        raise RuntimeError("tool_trust_update_conflict")
 
     def record_tool_rejection(self, *, tenant_id: str, tool_name: str) -> dict[str, Any]:
         clean = (tool_name or "").strip().lower()[:120] or "unknown"

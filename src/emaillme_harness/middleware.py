@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 WORKSPACE_TOOLS = frozenset({"ws_list", "ws_read", "ws_write", "ws_search"})
 WORKSPACE_WRITE_TOOLS = frozenset({"ws_write"})
 SCHEDULE_TOOLS = frozenset({"schedule_wakeup"})
-DEFAULT_SAFE_GUEST_TOOLS = frozenset({"http_get", "run_code", "attach_file"})
+DEFAULT_SAFE_GUEST_TOOLS: frozenset[str] = frozenset()
 
 
 class PolicyDecision(StrEnum):
@@ -44,10 +44,14 @@ def evaluate_tool_call(
     active_policy = policy or standard_policy()
     name = (tool_name or "").strip()
 
-    # 1. Guest on thread: hard-block owner workspace, external connectors, scheduling, and image tools.
+    # 1. Guest on thread: hard-block writes, owner workspace, external connectors,
+    #    scheduling, image tools, and any tool when prompt injection is flagged.
     if actor_mode == ActorMode.GUEST_ON_THREAD:
+        if injection_flagged:
+            return ToolPolicyResult(PolicyDecision.DENY, "injection_safeguard_denied")
         if (
             is_external_tool
+            or is_write_action
             or name in WORKSPACE_TOOLS
             or name in SCHEDULE_TOOLS
             or name == "generate_image"
@@ -57,12 +61,13 @@ def evaluate_tool_call(
             return ToolPolicyResult(PolicyDecision.DENY, "guest_tool_not_allowlisted")
         return ToolPolicyResult(PolicyDecision.ALLOW, "guest_safe_tool")
 
-    # 2. Untrusted / ambiguous multi-party thread: disable external connectors and workspace writes.
+    # 2. Untrusted / ambiguous multi-party thread: disable external connectors,
+    #    workspace tools, scheduling, and any write actions.
     if actor_mode == ActorMode.UNTRUSTED_GROUP:
         if is_external_tool:
             return ToolPolicyResult(PolicyDecision.DENY, "external_connectors_not_allowed")
-        if name in WORKSPACE_WRITE_TOOLS or name in SCHEDULE_TOOLS:
-            return ToolPolicyResult(PolicyDecision.DENY, "untrusted_group_write_denied")
+        if is_write_action or name in WORKSPACE_TOOLS or name in SCHEDULE_TOOLS:
+            return ToolPolicyResult(PolicyDecision.DENY, "untrusted_group_denied")
 
     # 3. Prompt injection flagged: restrict all writes, external connectors, and scheduling.
     if injection_flagged and (

@@ -3,8 +3,25 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from enum import StrEnum
+
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9:_.@+-]{0,127}$")
+
+
+def validate_identifier(value: str, *, field: str = "identifier") -> str:
+    """Validate a tenant_id, org_slug, thread_id, or similar key segment.
+
+    Rejects empty values, path separators (``/``, ``\\``), key delimiters (``#``),
+    traversal sequences (``..``), null bytes, and control characters.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"invalid_{field}")
+    cleaned = value.strip()
+    if not cleaned or ".." in cleaned or not _SAFE_ID_RE.match(cleaned):
+        raise ValueError(f"invalid_{field}")
+    return cleaned
 
 
 class ActorMode(StrEnum):
@@ -77,14 +94,19 @@ def normalize_identifier(value: str) -> str:
 
 def tenant_id_for_owner(owner_id: str, *, prefix: str = "u") -> str:
     """Derive a deterministic, non-PII tenant identifier from *owner_id*."""
-    digest = hashlib.sha256(normalize_identifier(owner_id).encode("utf-8")).hexdigest()[:24]
-    return f"{prefix}:{digest}"
+    clean_prefix = validate_identifier(prefix, field="prefix")
+    norm_owner = normalize_identifier(owner_id)
+    if not norm_owner:
+        raise ValueError("invalid_owner_id")
+    digest = hashlib.sha256(norm_owner.encode("utf-8")).hexdigest()[:24]
+    return f"{clean_prefix}:{digest}"
 
 
 def tenant_id_for_org(slug: str, *, prefix: str = "b") -> str:
     """Derive a tenant identifier for an organization or workspace slug."""
-    clean = (slug or "").strip().lower()
-    return f"{prefix}:{clean}"
+    clean_prefix = validate_identifier(prefix, field="prefix")
+    clean = validate_identifier((slug or "").strip().lower(), field="org_slug")
+    return f"{clean_prefix}:{clean}"
 
 
 def resolve_actor_mode(
@@ -94,23 +116,32 @@ def resolve_actor_mode(
     is_group: bool = False,
     connectors_allowed: bool = True,
     is_org_tier: bool = False,
+    is_org_member: bool = False,
 ) -> ActorMode:
     """Deterministically classify an inbound actor into an :class:`ActorMode`.
 
+    Fails closed when ``actor_id`` or ``owner_id`` is missing/empty.
     For organization/team tenants, untrusted or ambiguous multi-party threads
-    (``connectors_allowed=False``) map to :attr:`ActorMode.UNTRUSTED_GROUP`.
+    (``connectors_allowed=False``) or unverified actors (neither ``actor == owner``
+    nor ``is_org_member=True``) map to :attr:`ActorMode.UNTRUSTED_GROUP` (when
+    ``is_group=True``) or :attr:`ActorMode.GUEST_ON_THREAD`.
     For individual tenants, any non-owner participant on an owner-bound thread
     maps to :attr:`ActorMode.GUEST_ON_THREAD`.
     """
     actor = normalize_identifier(actor_id)
     owner = normalize_identifier(owner_id)
 
+    if not actor or not owner:
+        return ActorMode.UNTRUSTED_GROUP if is_group else ActorMode.GUEST_ON_THREAD
+
     if is_org_tier:
         if not connectors_allowed:
             return ActorMode.UNTRUSTED_GROUP
-        return ActorMode.OWNER_GROUP if is_group else ActorMode.OWNER_PRIVATE
+        if actor == owner or is_org_member:
+            return ActorMode.OWNER_GROUP if is_group else ActorMode.OWNER_PRIVATE
+        return ActorMode.UNTRUSTED_GROUP if is_group else ActorMode.GUEST_ON_THREAD
 
-    if actor and owner and actor != owner:
+    if actor != owner:
         return ActorMode.GUEST_ON_THREAD
     if is_group:
         return ActorMode.OWNER_GROUP

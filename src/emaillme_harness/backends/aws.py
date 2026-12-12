@@ -15,6 +15,8 @@ import base64
 import hashlib
 import json
 import os
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +26,8 @@ from emaillme_harness.protocols import BlobObject
 
 SEAL_PREFIX = "lv1:"
 SEALED_BINARY_MAGIC = b"LV1B"
+DEFAULT_DEK_CACHE_MAX_ENTRIES = 256
+DEFAULT_DEK_CACHE_TTL_SECONDS = 300.0
 
 
 def _require_boto3() -> tuple[Any, Any, Any]:
@@ -128,9 +132,17 @@ class DynamoDBStateStore:
                 return False
             raise
 
-    def update_fields(self, pk: str, sk: str, fields: dict[str, Any]) -> None:
+    def update_fields(
+        self,
+        pk: str,
+        sk: str,
+        fields: dict[str, Any],
+        *,
+        expected_fields: dict[str, Any] | None = None,
+    ) -> bool:
         if not fields:
-            return
+            return True
+        _, _, ClientError = _require_boto3()
         expr_parts: list[str] = []
         names: dict[str, str] = {}
         values: dict[str, Any] = {}
@@ -140,12 +152,31 @@ class DynamoDBStateStore:
             expr_parts.append(f"{nk} = {vk}")
             names[nk] = k
             values[vk] = v
-        self._table.update_item(
-            Key={"pk": pk, "sk": sk},
-            UpdateExpression="SET " + ", ".join(expr_parts),
-            ExpressionAttributeNames=names,
-            ExpressionAttributeValues=values,
-        )
+        kwargs: dict[str, Any] = {
+            "Key": {"pk": pk, "sk": sk},
+            "UpdateExpression": "SET " + ", ".join(expr_parts),
+            "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": values,
+        }
+        if expected_fields is not None:
+            cond_parts = ["attribute_exists(pk)"]
+            for idx, (ck, cv) in enumerate(expected_fields.items()):
+                cnk = f"#c{idx}"
+                cvk = f":cv{idx}"
+                cond_parts.append(f"{cnk} = {cvk}")
+                names[cnk] = ck
+                values[cvk] = cv
+            kwargs["ConditionExpression"] = " AND ".join(cond_parts)
+        try:
+            self._table.update_item(**kwargs)
+            return True
+        except ClientError as exc:
+            if (
+                expected_fields is not None
+                and exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+            ):
+                return False
+            raise
 
     def delete_item(self, pk: str, sk: str) -> None:
         self._table.delete_item(Key={"pk": pk, "sk": sk})
@@ -179,10 +210,11 @@ class DynamoDBStateStore:
 
 
 class KmsEnvelopeCrypto:
-    """AWS KMS envelope encryption with per-owner cached 256-bit AES-GCM DEKs.
+    """AWS KMS envelope encryption with per-owner bounded-TTL/LRU cached 256-bit AES-GCM DEKs.
 
-    Call :meth:`clear_key_cache` at the start of each Lambda invocation to ensure
-    plaintext keys never outlive a single request.
+    Call :meth:`clear_key_cache` at the end of each Lambda invocation (automatically
+    invoked by :meth:`~emaillme_harness.loop.AgentLoop.run_wake`) so plaintext keys
+    never outlive a single request.
     """
 
     def __init__(
@@ -193,6 +225,8 @@ class KmsEnvelopeCrypto:
         kms_client: Any | None = None,
         app_name: str = "emaillme",
         region_name: str | None = None,
+        max_cache_entries: int = DEFAULT_DEK_CACHE_MAX_ENTRIES,
+        cache_ttl_seconds: float = DEFAULT_DEK_CACHE_TTL_SECONDS,
     ) -> None:
         self._table = table
         self._kms_key_arn = kms_key_arn
@@ -204,7 +238,9 @@ class KmsEnvelopeCrypto:
             or os.environ.get("AWS_DEFAULT_REGION")
             or "us-east-1"
         )
-        self._key_cache: dict[str, bytes] = {}
+        self._max_cache_entries = max(1, int(max_cache_entries))
+        self._cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self._key_cache: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
 
     def _kms(self) -> Any:
         if self._kms_client is None:
@@ -215,6 +251,23 @@ class KmsEnvelopeCrypto:
     def clear_key_cache(self) -> None:
         self._key_cache.clear()
 
+    def _cache_get(self, owner: str) -> bytes | None:
+        entry = self._key_cache.get(owner)
+        if entry is None:
+            return None
+        dek, cached_at = entry
+        if self._cache_ttl_seconds > 0 and (time.monotonic() - cached_at) > self._cache_ttl_seconds:
+            self._key_cache.pop(owner, None)
+            return None
+        self._key_cache.move_to_end(owner)
+        return dek
+
+    def _cache_put(self, owner: str, dek: bytes) -> None:
+        self._key_cache[owner] = (dek, time.monotonic())
+        self._key_cache.move_to_end(owner)
+        while len(self._key_cache) > self._max_cache_entries:
+            self._key_cache.popitem(last=False)
+
     def _context(self, owner: str) -> dict[str, str]:
         return {"app": self._app_name, "purpose": "user-data-key", "owner": owner}
 
@@ -222,8 +275,9 @@ class KmsEnvelopeCrypto:
         """Return ``(owner_hash, plaintext_dek)``, generating and storing it once in DynamoDB."""
         _, _, ClientError = _require_boto3()
         owner = owner_hash(owner_id)
-        if owner in self._key_cache:
-            return owner, self._key_cache[owner]
+        cached = self._cache_get(owner)
+        if cached is not None:
+            return owner, cached
         item_key = {"pk": f"dek#{owner}", "sk": "v1"}
         item = self._table.get_item(Key=item_key).get("Item")
         if item is None:
@@ -242,7 +296,7 @@ class KmsEnvelopeCrypto:
                     },
                     ConditionExpression="attribute_not_exists(pk)",
                 )
-                self._key_cache[owner] = resp["Plaintext"]
+                self._cache_put(owner, resp["Plaintext"])
                 return owner, resp["Plaintext"]
             except ClientError as exc:
                 if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
@@ -255,7 +309,7 @@ class KmsEnvelopeCrypto:
             KeyId=self._kms_key_arn,
             EncryptionContext=self._context(owner),
         )["Plaintext"]
-        self._key_cache[owner] = plain
+        self._cache_put(owner, plain)
         return owner, plain
 
     def seal_json(self, owner_id: str, field: str, value: Any) -> str:

@@ -65,8 +65,20 @@ class StateStore(Protocol):
         """
         ...
 
-    def update_fields(self, pk: str, sk: str, fields: dict[str, Any]) -> None:
-        """Merge *fields* into an existing item at ``(pk, sk)``."""
+    def update_fields(
+        self,
+        pk: str,
+        sk: str,
+        fields: dict[str, Any],
+        *,
+        expected_fields: dict[str, Any] | None = None,
+    ) -> bool:
+        """Merge *fields* into an existing item at ``(pk, sk)``.
+
+        When *expected_fields* is provided, the update only succeeds if the
+        item exists and every key/value in *expected_fields* matches the
+        stored item; returns ``True`` if updated, ``False`` on condition failure.
+        """
         ...
 
     def delete_item(self, pk: str, sk: str) -> None:

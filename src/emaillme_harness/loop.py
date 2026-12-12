@@ -149,11 +149,46 @@ class AgentLoop:
         tenant_id: str | None = None,
         is_group: bool = False,
         is_org_tier: bool = False,
+        is_org_member: bool = False,
         connectors_allowed: bool = True,
         injection_flagged: bool = False,
         privacy_instruction: str = "",
     ) -> RunResult:
         """Execute one bounded serverless wake for an inbound message."""
+        try:
+            return self._run_wake_impl(
+                owner_id=owner_id,
+                actor_id=actor_id,
+                thread_id=thread_id,
+                user_message=user_message,
+                tenant_id=tenant_id,
+                is_group=is_group,
+                is_org_tier=is_org_tier,
+                is_org_member=is_org_member,
+                connectors_allowed=connectors_allowed,
+                injection_flagged=injection_flagged,
+                privacy_instruction=privacy_instruction,
+            )
+        finally:
+            clear_fn = getattr(self._crypto, "clear_key_cache", None)
+            if callable(clear_fn):
+                clear_fn()
+
+    def _run_wake_impl(
+        self,
+        *,
+        owner_id: str,
+        actor_id: str,
+        thread_id: str,
+        user_message: str,
+        tenant_id: str | None = None,
+        is_group: bool = False,
+        is_org_tier: bool = False,
+        is_org_member: bool = False,
+        connectors_allowed: bool = True,
+        injection_flagged: bool = False,
+        privacy_instruction: str = "",
+    ) -> RunResult:
         tid = tenant_id or tenant_id_for_owner(owner_id)
         actor_mode = resolve_actor_mode(
             actor_id=actor_id,
@@ -161,6 +196,7 @@ class AgentLoop:
             is_group=is_group,
             connectors_allowed=connectors_allowed,
             is_org_tier=is_org_tier,
+            is_org_member=is_org_member,
         )
         ws = self.workspace_for(tenant_id=tid, owner_id=owner_id)
         sess = self.session_for(tenant_id=tid, thread_id=thread_id, owner_id=owner_id)
@@ -169,12 +205,11 @@ class AgentLoop:
         profile_md = ""
         memory_md = ""
         skills = []
-        if actor_mode != ActorMode.GUEST_ON_THREAD:
+        if actor_mode in {ActorMode.OWNER_PRIVATE, ActorMode.OWNER_GROUP}:
             profile_md = ws.read_text(PROFILE_PATH) or ""
             if actor_mode == ActorMode.OWNER_PRIVATE:
                 memory_md = ws.read_text(MEMORY_PATH) or ""
-            if actor_mode in {ActorMode.OWNER_PRIVATE, ActorMode.OWNER_GROUP}:
-                skills = ws.list_skills()
+            skills = ws.list_skills()
 
         compiled = self._compiler.compile(
             base_system_prompt=self._base_system_prompt,
@@ -187,18 +222,29 @@ class AgentLoop:
         )
 
         # Reconstruct prior thread messages from append-only SessionLog (Layer 2).
+        # Never leak OWNER_PRIVATE (or untagged legacy) turns into GUEST_ON_THREAD
+        # or UNTRUSTED_GROUP wakes.
+        restricted_history = actor_mode in {
+            ActorMode.GUEST_ON_THREAD,
+            ActorMode.UNTRUSTED_GROUP,
+        }
         messages: list[dict[str, Any]] = []
         for ev in sess.load_events():
+            if restricted_history:
+                ev_mode = str(ev.payload.get("actor_mode") or "")
+                if not ev_mode or ev_mode == ActorMode.OWNER_PRIVATE.value:
+                    continue
             if ev.event_type == "user_message":
                 messages.append({"role": "user", "content": str(ev.payload.get("content") or "")})
             elif ev.event_type == "assistant_message":
                 messages.append({"role": "assistant", "content": str(ev.payload.get("content") or "")})
 
-        inbound_body = (
-            wrap_untrusted_block(f"guest:{actor_id}", user_message)
-            if actor_mode == ActorMode.GUEST_ON_THREAD
-            else user_message
-        )
+        if actor_mode == ActorMode.GUEST_ON_THREAD:
+            inbound_body = wrap_untrusted_block(f"guest:{actor_id}", user_message)
+        elif actor_mode == ActorMode.UNTRUSTED_GROUP:
+            inbound_body = wrap_untrusted_block(f"untrusted_group:{actor_id}", user_message)
+        else:
+            inbound_body = user_message
         user_content = f"{compiled.volatile_tail_prefix}\n\n{inbound_body}"
         messages.append({"role": "user", "content": user_content})
 
@@ -214,7 +260,20 @@ class AgentLoop:
 
         run_id = secrets.token_hex(6)
         offloaded_paths: list[str] = []
-        tool_list = list(self._tools.values())
+        # Pre-filter tools so denied tools are never exposed to the model.
+        tool_list: list[ToolSpec] = []
+        for spec in self._tools.values():
+            pre_verdict = evaluate_tool_call(
+                tool_name=spec.name,
+                actor_mode=actor_mode,
+                policy=self._policy,
+                injection_flagged=injection_flagged,
+                is_external_tool=spec.is_external,
+                is_write_action=spec.is_write,
+                tool_trusted=False,
+            )
+            if pre_verdict.decision != PolicyDecision.DENY:
+                tool_list.append(spec)
 
         for turn in range(1, self._policy.max_turns_per_wake + 1):
             response = self._model.complete(
@@ -226,7 +285,11 @@ class AgentLoop:
             if not response.tool_calls:
                 sess.append_event(
                     "assistant_message",
-                    {"content": response.text, "turns": turn},
+                    {
+                        "actor_mode": actor_mode.value,
+                        "content": response.text,
+                        "turns": turn,
+                    },
                     status="done",
                 )
                 return RunResult(
@@ -264,7 +327,11 @@ class AgentLoop:
                 if verdict.decision == PolicyDecision.DENY:
                     sess.append_event(
                         "tool_denied",
-                        {"tool_name": spec.name, "reason": verdict.reason},
+                        {
+                            "actor_mode": actor_mode.value,
+                            "tool_name": spec.name,
+                            "reason": verdict.reason,
+                        },
                     )
                     messages.append(
                         {
@@ -296,6 +363,7 @@ class AgentLoop:
                     sess.append_event(
                         "approval_requested",
                         {
+                            "actor_mode": actor_mode.value,
                             "approval_id": rec.approval_id,
                             "tool_name": spec.name,
                             "reason": verdict.reason,
@@ -314,8 +382,12 @@ class AgentLoop:
                     )
 
                 raw_output = str(spec.handler(call.arguments))
-                # Never offload into owner workspace during a guest wake.
-                offload_ws = ws if actor_mode != ActorMode.GUEST_ON_THREAD else None
+                # Never offload into owner workspace during a guest or untrusted group wake.
+                offload_ws = (
+                    ws
+                    if actor_mode in {ActorMode.OWNER_PRIVATE, ActorMode.OWNER_GROUP}
+                    else None
+                )
                 model_text, scratch_path = offload_tool_output(
                     output=raw_output,
                     tool_name=spec.name,
@@ -326,9 +398,15 @@ class AgentLoop:
                 )
                 if scratch_path:
                     offloaded_paths.append(scratch_path)
+                if spec.is_external:
+                    model_text = wrap_untrusted_block(f"tool:{spec.name}", model_text)
                 sess.append_event(
                     "tool_result",
-                    {"tool_name": spec.name, "bytes": len(raw_output.encode("utf-8"))},
+                    {
+                        "actor_mode": actor_mode.value,
+                        "tool_name": spec.name,
+                        "bytes": len(raw_output.encode("utf-8")),
+                    },
                     scratch_ref=scratch_path,
                 )
                 messages.append(
