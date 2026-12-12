@@ -52,12 +52,11 @@ class ContextCompiler:
     ) -> CompiledContext:
         layer0 = (base_system_prompt or "").strip()
 
-        # Structural isolation: GUEST_ON_THREAD never receives PROFILE.md,
-        # MEMORY.md, or skills/ from the account holder's workspace.
+        # Structural isolation: GUEST_ON_THREAD and UNTRUSTED_GROUP never receive
+        # PROFILE.md, MEMORY.md, or skills/ from the account holder's workspace.
         include_profile = actor_mode in {
             ActorMode.OWNER_PRIVATE,
             ActorMode.OWNER_GROUP,
-            ActorMode.UNTRUSTED_GROUP,
         }
         include_memory = actor_mode == ActorMode.OWNER_PRIVATE
         include_skills = actor_mode in {ActorMode.OWNER_PRIVATE, ActorMode.OWNER_GROUP}
@@ -65,9 +64,10 @@ class ContextCompiler:
         layer1_parts: list[str] = []
         loaded_profile = False
         if include_profile and (profile_md or "").strip():
+            framed_profile = wrap_untrusted_block("account_profile", profile_md.strip())
             layer1_parts.append(
                 f"{self._preferences_frame}\n\n"
-                f"Account profile (PROFILE.md):\n-----\n{profile_md.strip()}\n-----"
+                f"Account profile (PROFILE.md):\n{framed_profile}"
             )
             loaded_profile = True
 

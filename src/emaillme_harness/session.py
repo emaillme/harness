@@ -11,14 +11,18 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from emaillme_harness.policy import validate_identifier
 from emaillme_harness.protocols import EnvelopeCrypto, StateStore
 
 SESSION_TTL_SECONDS = 90 * 24 * 3600
 INLINE_PAYLOAD_MAX_BYTES = 4096
+MAX_SEQ_RETRIES = 16
 
 
 def session_pk(tenant_id: str, thread_id: str) -> str:
-    return f"sess#{tenant_id}#{thread_id}"
+    clean_tid = validate_identifier(tenant_id, field="tenant_id")
+    clean_thr = validate_identifier(thread_id, field="thread_id")
+    return f"sess#{clean_tid}#{clean_thr}"
 
 
 def event_sk(seq: int) -> str:
@@ -60,11 +64,11 @@ class SessionLog:
     ) -> None:
         self._state = state
         self._crypto = crypto
-        self._tenant_id = tenant_id
-        self._thread_id = thread_id
+        self._tenant_id = validate_identifier(tenant_id, field="tenant_id")
+        self._thread_id = validate_identifier(thread_id, field="thread_id")
         self._owner_id = owner_id
         self._ttl_seconds = ttl_seconds
-        self._pk = session_pk(tenant_id, thread_id)
+        self._pk = session_pk(self._tenant_id, self._thread_id)
 
     def load_meta(self) -> SessionMetadata:
         item = self._state.get_item(self._pk, "meta") or {}
@@ -107,20 +111,30 @@ class SessionLog:
         meta = self.load_meta()
         seq = meta.last_seq + 1
         now = int(time.time())
-        sealed_payload = self._crypto.seal_json(self._owner_id, f"sess_ev:{seq}", payload)
-        self._state.put_item(
-            {
-                "pk": self._pk,
-                "sk": event_sk(seq),
-                "seq": seq,
-                "event_type": event_type,
-                "payload": sealed_payload,
-                "scratch_ref": scratch_ref,
-                "created_at": now,
-                "ttl": now + self._ttl_seconds,
-            }
-        )
-        meta.last_seq = seq
+        inserted = False
+        for _ in range(MAX_SEQ_RETRIES):
+            sealed_payload = self._crypto.seal_json(self._owner_id, f"sess_ev:{seq}", payload)
+            inserted = self._state.put_item(
+                {
+                    "pk": self._pk,
+                    "sk": event_sk(seq),
+                    "seq": seq,
+                    "event_type": event_type,
+                    "payload": sealed_payload,
+                    "scratch_ref": scratch_ref,
+                    "created_at": now,
+                    "ttl": now + self._ttl_seconds,
+                },
+                if_not_exists=True,
+            )
+            if inserted:
+                break
+            meta = self.load_meta()
+            seq = max(seq + 1, meta.last_seq + 1)
+        if not inserted:
+            raise RuntimeError("session_seq_allocation_conflict")
+
+        meta.last_seq = max(meta.last_seq, seq)
         if status is not None:
             meta.status = status
         if execution_ref is not None:
@@ -146,12 +160,9 @@ class SessionLog:
             if seq <= after_seq:
                 continue
             raw_payload = item.get("payload")
-            if self._crypto.is_sealed(raw_payload):
-                payload = self._crypto.open_json(self._owner_id, f"sess_ev:{seq}", raw_payload)
-            elif isinstance(raw_payload, dict):
-                payload = raw_payload
-            else:
-                payload = {}
+            if not self._crypto.is_sealed(raw_payload):
+                raise ValueError(f"unsealed_session_event:{seq}")
+            payload = self._crypto.open_json(self._owner_id, f"sess_ev:{seq}", raw_payload)
             out.append(
                 SessionEvent(
                     seq=seq,

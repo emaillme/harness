@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from emaillme_harness.policy import TierPolicy, standard_policy
+from emaillme_harness.policy import TierPolicy, standard_policy, validate_identifier
 from emaillme_harness.protocols import BlobStore, EnvelopeCrypto, StateStore
 from emaillme_harness.skills import SkillMeta, parse_skill_frontmatter
 
@@ -81,7 +81,7 @@ class SealedWorkspace:
         self._blobs = blobs
         self._crypto = crypto
         self._state = state
-        self._tenant_id = tenant_id
+        self._tenant_id = validate_identifier(tenant_id, field="tenant_id")
         self._owner_id = owner_id
         self._policy = policy or standard_policy()
 

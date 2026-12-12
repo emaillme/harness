@@ -73,13 +73,27 @@ class MemoryStateStore:
         self._items[key] = copy.deepcopy(item)
         return True
 
-    def update_fields(self, pk: str, sk: str, fields: dict[str, Any]) -> None:
+    def update_fields(
+        self,
+        pk: str,
+        sk: str,
+        fields: dict[str, Any],
+        *,
+        expected_fields: dict[str, Any] | None = None,
+    ) -> bool:
         key = (pk, sk)
         existing = self._items.get(key)
+        if expected_fields is not None:
+            if existing is None:
+                return False
+            for k, expected in expected_fields.items():
+                if existing.get(k) != expected:
+                    return False
         if existing is None:
             existing = {"pk": pk, "sk": sk}
             self._items[key] = existing
         existing.update(copy.deepcopy(fields))
+        return True
 
     def delete_item(self, pk: str, sk: str) -> None:
         self._items.pop((pk, sk), None)

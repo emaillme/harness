@@ -65,12 +65,37 @@ class _FakeTable:
         Key: dict[str, str],
         ExpressionAttributeNames: dict[str, str],
         ExpressionAttributeValues: dict[str, Any],
+        ConditionExpression: str = "",
         **_: Any,
     ) -> None:
         key = (Key["pk"], Key["sk"])
+        if ConditionExpression:
+            if "attribute_exists(pk)" in ConditionExpression and key not in self.items:
+                raise ClientError(
+                    {"Error": {"Code": "ConditionalCheckFailedException", "Message": "missing"}},
+                    "UpdateItem",
+                )
+            existing = self.items.get(key) or {}
+            idx = 0
+            while f"#c{idx}" in ExpressionAttributeNames:
+                attr = ExpressionAttributeNames[f"#c{idx}"]
+                expected = ExpressionAttributeValues[f":cv{idx}"]
+                if existing.get(attr) != expected:
+                    raise ClientError(
+                        {
+                            "Error": {
+                                "Code": "ConditionalCheckFailedException",
+                                "Message": "mismatch",
+                            }
+                        },
+                        "UpdateItem",
+                    )
+                idx += 1
         row = self.items.setdefault(key, {"pk": Key["pk"], "sk": Key["sk"]})
-        for idx in range(len(ExpressionAttributeNames)):
+        idx = 0
+        while f"#f{idx}" in ExpressionAttributeNames:
             row[ExpressionAttributeNames[f"#f{idx}"]] = ExpressionAttributeValues[f":v{idx}"]
+            idx += 1
 
     def delete_item(self, *, Key: dict[str, str]) -> None:
         self.items.pop((Key["pk"], Key["sk"]), None)
@@ -209,5 +234,5 @@ def test_aws_backend_roundtrip_and_wire_format() -> None:
     )
     assert wakeup.schedule_name in eb.created
     assert eb.created[wakeup.schedule_name]["ActionAfterCompletion"] == "NONE"
-    assert sched.delete(tenant_id=tid, schedule_id=wakeup.schedule_id) is True
+    assert sched.delete(tenant_id=tid, owner_id=owner, schedule_id=wakeup.schedule_id) is True
     assert wakeup.schedule_name not in eb.created

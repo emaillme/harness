@@ -215,6 +215,14 @@ def test_middleware_policy_gate_and_offload() -> None:
     )
     assert (
         evaluate_tool_call(tool_name="http_get", actor_mode=ActorMode.GUEST_ON_THREAD).decision
+        == PolicyDecision.DENY
+    )
+    assert (
+        evaluate_tool_call(
+            tool_name="safe_read",
+            actor_mode=ActorMode.GUEST_ON_THREAD,
+            safe_guest_tools=frozenset({"safe_read"}),
+        ).decision
         == PolicyDecision.ALLOW
     )
     assert (
@@ -327,7 +335,7 @@ def test_approvals_earned_trust_and_scheduler() -> None:
             prompt="Second",
             policy=policy,
         )
-    assert sched.delete(tenant_id=tid, schedule_id=w.schedule_id) is True
+    assert sched.delete(tenant_id=tid, owner_id=owner, schedule_id=w.schedule_id) is True
     assert w.schedule_name not in backend.scheduler.schedules
 
 
