@@ -1,6 +1,6 @@
 [project]
 name = "emaillme-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-idle-cost, multi-tenant serverless AI agent harness (AWS-native with pluggable backends)"
 readme = "README.md"
 license = { file = "LICENSE" }
